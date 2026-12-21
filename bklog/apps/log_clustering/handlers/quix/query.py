@@ -288,10 +288,19 @@ class QuixPatternHandler(PatternHandler):
         )
         return page_start.shift(days=-1)
 
+    def _pattern_table_label(self) -> str:
+        return f"{BaseIndexSetHandler.get_data_label(self._index_set_id)}_pattern"
+
+    def _pattern_index_set_ids(self) -> list[str]:
+        return [str(self._index_set_id)]
+
+    def _pattern_tenant_id(self) -> str:
+        return self.runtime.bk_tenant_id
+
     def _signature_patterns(self, signatures):
         if not signatures:
             return []
-        label = f"{BaseIndexSetHandler.get_data_label(self._index_set_id)}_pattern"
+        label = self._pattern_table_label()
         lookup_start = self._pattern_lookup_start()
         cutoff = self._reaccess_cutoff()
         if cutoff is not None and lookup_start < arrow.get(cutoff):
@@ -303,7 +312,7 @@ class QuixPatternHandler(PatternHandler):
                 # 模板覆盖写会移动文档时间。每批刷新上界，覆盖查询期间更新的模板。
                 end = str(int((timezone.now() + PATTERN_LOOKUP_GRACE).timestamp() * 1000))
                 fields = [
-                    {"field_name": "index_set_id", "op": "eq", "value": [str(self._index_set_id)]},
+                    {"field_name": "index_set_id", "op": "eq", "value": self._pattern_index_set_ids()},
                     {"field_name": "signature", "op": "eq", "value": batch},
                 ]
                 result = UnifyQueryApi.query_ts_raw(
@@ -326,7 +335,7 @@ class QuixPatternHandler(PatternHandler):
                             }
                         ],
                     },
-                    bk_tenant_id=self.runtime.bk_tenant_id,
+                    bk_tenant_id=self._pattern_tenant_id(),
                 )
                 hits = result["list"]
                 for hit in hits:

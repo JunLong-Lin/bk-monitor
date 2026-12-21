@@ -30,7 +30,7 @@ from apps.log_clustering.constants import (
     DEFAULT_NOTICE_WAY,
     DEFAULT_NOTIFY_RECEIVER_TYPE,
 )
-from apps.log_clustering.models import ClusteringConfig, NoticeGroup
+from apps.log_clustering.models import ClusteringConfig, ClusteringGroupConfig, NoticeGroup
 from apps.log_databus.constants import EMPTY_REQUEST_USER
 from apps.log_search.models import LogIndexSet
 
@@ -83,6 +83,15 @@ class MonitorUtils(object):
 
     @classmethod
     def _generate_maintainer(cls, index_set_id):
-        clustering_config = ClusteringConfig.get_by_index_set_id(index_set_id)
-        maintainers = {clustering_config.created_by} - {EMPTY_REQUEST_USER}
-        return maintainers
+        clustering_config = ClusteringConfig.get_by_index_set_id(index_set_id, raise_exception=False)
+        if clustering_config:
+            return {clustering_config.created_by} - {EMPTY_REQUEST_USER}
+        group_config = ClusteringGroupConfig.objects.filter(index_set_id=index_set_id).first()
+        if group_config:
+            maintainers = {group_config.created_by} - {EMPTY_REQUEST_USER}
+            if maintainers:
+                return maintainers
+        group = LogIndexSet.objects.filter(index_set_id=index_set_id, is_group=True).first()
+        if group:
+            return {group.created_by} - {EMPTY_REQUEST_USER}
+        return set()

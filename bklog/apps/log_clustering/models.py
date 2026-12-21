@@ -689,3 +689,33 @@ class LogClusteringOperation(OperateRecordModel):
             {"step": step, "status": status, "message": message, "time": timezone.now().strftime("%Y-%m-%d %H:%M:%S")}
         )
         self.save(update_fields=["step", "steps", "updated_at", "updated_by"])
+
+
+class ClusteringGroupConfig(SoftDeleteModel):
+    """索引组聚类配置，仅承载分组字段与告警开关，运行态沿用子集 Runtime。"""
+
+    index_set_id = models.IntegerField(_("索引组ID"), unique=True, db_index=True)
+    bk_biz_id = models.IntegerField(_("业务ID"), db_index=True)
+    related_space_pre_bk_biz_id = models.IntegerField(_("关联空间业务ID"), null=True, blank=True)
+    group_fields = models.JSONField(_("分组字段"), default=list)
+    new_cls_strategy_enable = models.BooleanField(_("是否开启新类告警"), default=False)
+    normal_strategy_enable = models.BooleanField(_("是否开启数量突增告警"), default=False)
+
+    class Meta:
+        verbose_name = _("日志聚类索引组配置")
+        verbose_name_plural = _("日志聚类索引组配置")
+
+
+class ClusteringGroupPatternStrategy(SoftDeleteModel):
+    """索引组单 Pattern 策略绑定，备注与负责人继续共享 ClusteringRemark。"""
+
+    index_set_id = models.IntegerField(_("索引组ID"), db_index=True)
+    remark_id = models.IntegerField(_("聚类备注ID"), db_index=True)
+    strategy_id = models.IntegerField(_("监控策略ID"), default=0)
+    strategy_enabled = models.BooleanField(_("是否启用策略"), default=False)
+    notice_group_id = models.IntegerField(_("通知组ID"), default=0)
+
+    class Meta:
+        verbose_name = _("日志聚类组级单 Pattern 策略")
+        verbose_name_plural = _("日志聚类组级单 Pattern 策略")
+        unique_together = (("index_set_id", "remark_id"),)

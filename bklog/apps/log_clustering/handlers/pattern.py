@@ -23,7 +23,6 @@ import copy
 from itertools import chain
 
 import arrow
-from django.conf import settings
 from django.db.transaction import atomic
 from django.utils.functional import cached_property
 
@@ -32,8 +31,6 @@ from apps.feature_toggle.handlers.toggle import FeatureToggleObject
 from apps.feature_toggle.plugins.constants import BKDATA_CLUSTERING_TOGGLE
 from apps.log_clustering.constants import (
     AGGS_FIELD_PREFIX,
-    DEFAULT_ACTION_NOTICE,
-    DEFAULT_ALERT_NOTICE,
     DEFAULT_LABEL,
     DOUBLE_PERCENTAGE,
     HOUR_MINUTES,
@@ -90,12 +87,20 @@ class PatternHandler:
         self._year_on_year_hour = query.get("year_on_year_hour", 0)
         self._group_by = query.get("group_by", [])
         self._include_origin_log = query.get("include_origin_log", False)
-        self._clustering_config = ClusteringConfig.get_by_index_set_id(index_set_id=index_set_id)
+        self._clustering_config = self._get_clustering_config()
         self._query = query
 
         self._remark_config = query.get("remark_config", RemarkConfigEnum.ALL.value)
         self._owner_config = query.get("owner_config", OwnerConfigEnum.ALL.value)
         self._owners = query.get("owners", [])
+
+    def _get_clustering_config(self):
+        return ClusteringConfig.get_by_index_set_id(index_set_id=self._index_set_id)
+
+    def _get_strategy_binding(self, exact_remark) -> tuple[int, bool]:
+        if not exact_remark:
+            return 0, False
+        return exact_remark["strategy_id"], exact_remark["strategy_enabled"]
 
     def pattern_search(self):
         """
@@ -196,8 +201,7 @@ class PatternHandler:
             remark = content.remark_source["remark"] if content.remark_source else []
             owners = content.owner_source["owners"] if content.owner_source else []
             # 策略与告警组绑定在具体分组组合上，继承来的行不带出它们，否则会出现停不掉的假开关
-            strategy_id = content.exact["strategy_id"] if content.exact else 0
-            strategy_enabled = content.exact["strategy_enabled"] if content.exact else False
+            strategy_id, strategy_enabled = self._get_strategy_binding(content.exact)
 
             result.append(
                 {
@@ -680,50 +684,9 @@ class PatternHandler:
         """
         日志聚类-数据指纹 页面展示信息修改
         """
-        remark_obj = self._materialize_remark(params)
+        from apps.log_clustering.handlers.group_pattern import apply_shared_remark_owner
 
-        owners = list(set(params.get("owners", [])))
-
-        if not remark_obj:
-            remark_obj = ClusteringRemark(
-                bk_biz_id=self._clustering_config.bk_biz_id,
-                signature=params["signature"],
-                origin_pattern=params["origin_pattern"],
-                groups=params["groups"],
-                group_hash=ClusteringRemark.convert_groups_to_groups_hash(params["groups"]),
-                owners=owners,
-            )
-        else:
-            remark_obj.owners = owners
-        remark_obj.save()
-
-        if not remark_obj.strategy_id or not remark_obj.strategy_enabled:
-            return model_to_dict(remark_obj)
-        # 更新告警组
-        if settings.USE_NEW_MONITOR_APIGATEWAY:
-            user_group = MonitorApi.search_user_groups(
-                {"bk_biz_ids": [self._clustering_config.bk_biz_id], "ids": [remark_obj.notice_group_id]}
-            )[0]
-            MonitorApi.save_notice_group(
-                params={
-                    "id": remark_obj.notice_group_id,
-                    "name": user_group["name"],
-                    "bk_biz_id": user_group["bk_biz_id"],
-                    "duty_arranges": [{"users": [{"type": "user", "id": name} for name in remark_obj.owners]}],
-                    "alert_notice": DEFAULT_ALERT_NOTICE,
-                    "action_notice": DEFAULT_ACTION_NOTICE,
-                }
-            )
-        else:
-            MonitorApi.save_notice_group(
-                params={
-                    "id": remark_obj.notice_group_id,
-                    "notice_receiver": [{"type": "user", "id": name} for name in remark_obj.owners],
-                    "bk_biz_id": self._clustering_config.bk_biz_id,
-                }
-            )
-
-        return model_to_dict(remark_obj)
+        return apply_shared_remark_owner(self, params)
 
     @atomic
     def update_group_fields(self, group_fields: list):

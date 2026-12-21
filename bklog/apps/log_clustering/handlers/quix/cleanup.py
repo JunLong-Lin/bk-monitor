@@ -26,6 +26,8 @@ from apps.api import MonitorApi
 from apps.log_clustering.constants import StrategiesType
 from apps.log_clustering.models import (
     ClusteringConfig,
+    ClusteringGroupConfig,
+    ClusteringGroupPatternStrategy,
     ClusteringRemark,
     ClusteringSubscription,
     SignatureStrategySettings,
@@ -46,13 +48,24 @@ class ClusteringAlertCleaner:
     每次执行按当前存量收集，已删除的不再处理，失败后续跑只处理剩余项
     """
 
-    def __init__(self, index_set_id: int):
+    def __init__(self, index_set_id: int, is_group: bool = False, bk_biz_id: int | None = None):
         self.index_set_id = index_set_id
-        self.clustering_config = ClusteringConfig.get_by_index_set_id(index_set_id=index_set_id, raise_exception=False)
+        self.is_group = is_group
+        self._bk_biz_id = bk_biz_id
+        self.clustering_config = None if is_group else ClusteringConfig.get_by_index_set_id(
+            index_set_id=index_set_id, raise_exception=False
+        )
+        self.group_config = (
+            ClusteringGroupConfig.objects.filter(index_set_id=index_set_id).first() if is_group else None
+        )
 
     @property
     def bk_biz_id(self) -> int | None:
         # 与 ClusteringMonitorHandler 创建策略时使用的业务一致
+        if self.is_group:
+            if self.group_config:
+                return self.group_config.related_space_pre_bk_biz_id or self.group_config.bk_biz_id
+            return self._bk_biz_id
         if not self.clustering_config:
             return None
         return self.clustering_config.related_space_pre_bk_biz_id or self.clustering_config.bk_biz_id
@@ -61,7 +74,13 @@ class ClusteringAlertCleaner:
         return {
             "new_cls_strategy_count": self._signature_strategies(StrategiesType.NEW_CLS_strategy).count(),
             "normal_strategy_count": self._signature_strategies(StrategiesType.NORMAL_STRATEGY).count(),
-            "pattern_strategy_count": len(self._pattern_remarks()),
+            "pattern_strategy_count": (
+                ClusteringGroupPatternStrategy.objects.filter(
+                    index_set_id=self.index_set_id, strategy_id__gt=0
+                ).count()
+                if self.is_group
+                else len(self._pattern_remarks())
+            ),
             "subscription_count": self._subscriptions().count(),
         }
 
@@ -76,6 +95,9 @@ class ClusteringAlertCleaner:
                         setting, config_fields
                     ),
                 )
+        if self.is_group:
+            self._run_group_pattern_strategies()
+            return
         for remark in self._pattern_remarks():
             self._delete_strategy(
                 remark.strategy_id,
@@ -84,6 +106,24 @@ class ClusteringAlertCleaner:
                     strategy_id=0, strategy_enabled=False
                 ),
             )
+
+    def _run_group_pattern_strategies(self) -> None:
+        bindings = list(
+            ClusteringGroupPatternStrategy.objects.filter(index_set_id=self.index_set_id, strategy_id__gt=0)
+        )
+        for binding in bindings:
+            self._delete_strategy(
+                binding.strategy_id,
+                self.bk_biz_id,
+                lambda binding=binding: ClusteringGroupPatternStrategy.objects.filter(pk=binding.pk).delete(),
+            )
+        ClusteringGroupPatternStrategy.objects.filter(index_set_id=self.index_set_id).delete()
+        if self.group_config and (
+            self.group_config.new_cls_strategy_enable or self.group_config.normal_strategy_enable
+        ):
+            self.group_config.new_cls_strategy_enable = False
+            self.group_config.normal_strategy_enable = False
+            self.group_config.save(update_fields=["new_cls_strategy_enable", "normal_strategy_enable", "updated_at"])
 
     def _signature_strategies(self, strategy_type: str):
         return SignatureStrategySettings.objects.filter(
@@ -128,6 +168,16 @@ class ClusteringAlertCleaner:
 
     def _clear_signature_strategy(self, setting: SignatureStrategySettings, config_fields: dict):
         setting.delete()
+        if self.is_group:
+            if self.group_config:
+                if "new_cls_strategy_output" in config_fields:
+                    self.group_config.new_cls_strategy_enable = False
+                    field = "new_cls_strategy_enable"
+                else:
+                    self.group_config.normal_strategy_enable = False
+                    field = "normal_strategy_enable"
+                self.group_config.save(update_fields=[field, "updated_at"])
+            return
         ClusteringConfig.objects.filter(index_set_id=self.index_set_id).update(**config_fields)
 
     @staticmethod

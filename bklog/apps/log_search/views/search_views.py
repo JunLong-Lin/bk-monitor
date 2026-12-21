@@ -430,6 +430,13 @@ class SearchViewSet(APIViewSet):
         data = self.params_valid(SearchAttrSerializer)
         index_set = self.get_object()
         _apply_index_set_search_bk_biz_id(index_set, data, request)
+        if index_set.is_group and data.get("addition"):
+            from apps.log_clustering.handlers.group import GroupClusteringContext
+            from apps.log_clustering.handlers.group_search import has_signature_condition, search_group_clustered
+
+            if has_signature_condition(data.get("addition", [])) and GroupClusteringContext(index_set).M >= 1:
+                apply_query_scope(index_set, data, request)
+                return Response(search_group_clustered(index_set, data))
         if any(signature_condition(item.get("field", "")) for item in data.get("addition", [])):
             runtime = get_query_runtime(index_set_id)
             if runtime:
@@ -1180,6 +1187,36 @@ class SearchViewSet(APIViewSet):
         # 添加索引集自定义配置
         custom_config = IndexSetCustomConfigHandler(index_set_id=int(index_set_id)).get_index_set_config()
         fields.update({"custom_config": custom_config})
+        if getattr(index_set_obj, "is_group", False):
+            from apps.log_clustering.handlers.group import GroupClusteringContext
+            from apps.log_clustering.models import ClusteringGroupConfig
+
+            context = GroupClusteringContext(index_set_obj)
+            config = ClusteringGroupConfig.objects.filter(index_set_id=index_set_obj.index_set_id).first()
+            summary = {
+                "is_active": context.M > 0,
+                "is_group": True,
+                "total_child_count": context.N,
+                "clustered_child_count": context.M,
+                "unsupported_bkdata_count": len(context.legacy_bkdata_child_ids),
+                "group_fields": list(config.group_fields or []) if config else [],
+            }
+            configs = fields.get("config")
+            if isinstance(configs, list):
+                replaced = False
+                for entry in configs:
+                    if entry.get("name") == "clustering_config":
+                        entry["is_active"] = context.M > 0
+                        entry["extra"] = {
+                            "collector_config_id": None,
+                            "signature_switch": context.M > 0,
+                            **summary,
+                        }
+                        replaced = True
+                        break
+                if not replaced:
+                    configs.append({"name": "clustering_config", "is_active": context.M > 0, "extra": summary})
+            fields["clustering_config"] = summary
         return Response(fields)
 
     @detail_route(methods=["GET"], url_path="bcs_web_console")

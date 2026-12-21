@@ -63,6 +63,9 @@ def sync_mapping_snapshot_subtask(index_set_id=None):
         if e.code in [BkDataErrorCode.STORAGE_TYPE_ERROR, BkDataErrorCode.COULD_NOT_GET_METADATA_ERROR]:
             index_set_obj.is_active = False
             index_set_obj.save(update_fields=["is_active"])
+            from apps.log_clustering.handlers.group import schedule_parent_group_clustering_sync
+
+            schedule_parent_group_clustering_sync(index_set_obj.index_set_id)
         logger.exception(
             f"[sync_single_index_set_mapping_snapshot] index_set({index_set_obj.index_set_id} call mapping error: {e})"
         )

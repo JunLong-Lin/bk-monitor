@@ -3609,20 +3609,6 @@ class TestPlatformIndexListAndRouter(TestCase):
                         "space_id": space_id,
                     },
                 ),
-                (
-                    {
-                        "data_label": f"bklog_index_set_{empty_group.index_set_id}_clustered",
-                        "space_type": space_type,
-                        "space_id": space_id,
-                    },
-                ),
-                (
-                    {
-                        "data_label": f"bklog_index_set_{empty_group.index_set_id}_pattern",
-                        "space_type": space_type,
-                        "space_id": space_id,
-                    },
-                ),
             ],
         )
 
@@ -3698,44 +3684,18 @@ class TestPlatformIndexListAndRouter(TestCase):
         )
         space_type, space_id = self.OWNER_SPACE.split("__", 1)
 
-        with patch(
-            "apps.log_search.handlers.index_set.TransferApi.clean_log_router", return_value={}
-        ) as mock_clean_router:
+        with (
+            patch("apps.log_clustering.tasks.group.sync_group_clustering_routes.delay") as mock_cleanup,
+            patch("apps.log_search.handlers.index_set.TransferApi.clean_log_router", return_value={}) as mock_clean_router,
+        ):
             with self.captureOnCommitCallbacks(execute=True):
                 IndexGroupHandler(index_set_id=group.index_set_id).delete_index_group()
 
-        self.assertCountEqual(
-            [c.args for c in mock_clean_router.call_args_list],
-            [
-                (
-                    {
-                        "data_label": f"bklog_index_set_{group.index_set_id}",
-                        "space_type": space_type,
-                        "space_id": space_id,
-                    },
-                ),
-                (
-                    {
-                        "data_label": f"bklog_index_set_{group.index_set_id}_analysis",
-                        "space_type": space_type,
-                        "space_id": space_id,
-                    },
-                ),
-                (
-                    {
-                        "data_label": f"bklog_index_set_{group.index_set_id}_clustered",
-                        "space_type": space_type,
-                        "space_id": space_id,
-                    },
-                ),
-                (
-                    {
-                        "data_label": f"bklog_index_set_{group.index_set_id}_pattern",
-                        "space_type": space_type,
-                        "space_id": space_id,
-                    },
-                ),
-            ],
+        mock_clean_router.assert_not_called()
+        mock_cleanup.assert_called_once()
+        self.assertEqual(
+            mock_cleanup.call_args.args,
+            (group.index_set_id, "system", self.OWNER_SPACE, 2, True),
         )
         self.assertFalse(LogIndexSet.objects.filter(index_set_id=group.index_set_id).exists())
         self.assertTrue(LogIndexSet.objects.filter(index_set_id=child.index_set_id).exists())
@@ -3760,9 +3720,12 @@ class TestPlatformIndexListAndRouter(TestCase):
             apply_status=LogIndexSetData.Status.NORMAL,
         )
 
-        with patch(
-            "apps.log_search.handlers.index_set.TransferApi.clean_log_router", return_value={}
-        ) as mock_clean_router:
+        with (
+            patch("apps.log_clustering.tasks.group.sync_group_clustering_routes.delay") as mock_group_sync,
+            patch(
+                "apps.log_search.handlers.index_set.TransferApi.clean_log_router", return_value={}
+            ) as mock_clean_router,
+        ):
             with self.captureOnCommitCallbacks(execute=True):
                 handler = BaseIndexSetHandler(
                     index_set_name=child.index_set_name,
@@ -3783,11 +3746,10 @@ class TestPlatformIndexListAndRouter(TestCase):
                 f"bklog_index_set_{child.index_set_id}_pattern",
                 f"bklog_index_set_{group.index_set_id}",
                 f"bklog_index_set_{group.index_set_id}_analysis",
-                f"bklog_index_set_{group.index_set_id}_clustered",
-                f"bklog_index_set_{group.index_set_id}_pattern",
             },
         )
-        self.assertEqual(len(cleaned_labels), 8)
+        self.assertEqual(len(cleaned_labels), 6)
+        mock_group_sync.assert_called_once_with(group.index_set_id, None)
 
     def test_delete_stopped_child_index_set_syncs_parent_group_with_remaining_member(self):
         """父组有 A、B 两成员，A 先停用再删除：提交后清理 A 路由，且父组仅同步剩余成员 B。"""
@@ -4020,9 +3982,12 @@ class TestPlatformIndexListAndRouter(TestCase):
             apply_status=LogIndexSetData.Status.NORMAL,
         )
 
-        with patch(
-            "apps.log_search.handlers.index_set.TransferApi.clean_log_router", return_value={}
-        ) as mock_clean_router:
+        with (
+            patch("apps.log_clustering.tasks.group.sync_group_clustering_routes.delay") as mock_group_sync,
+            patch(
+                "apps.log_search.handlers.index_set.TransferApi.clean_log_router", return_value={}
+            ) as mock_clean_router,
+        ):
             with self.captureOnCommitCallbacks(execute=True):
                 IndexSetHandler(index_set_id=child.index_set_id).update_parent_index_sets([])
 
@@ -4032,11 +3997,10 @@ class TestPlatformIndexListAndRouter(TestCase):
             {
                 f"bklog_index_set_{group.index_set_id}",
                 f"bklog_index_set_{group.index_set_id}_analysis",
-                f"bklog_index_set_{group.index_set_id}_clustered",
-                f"bklog_index_set_{group.index_set_id}_pattern",
             },
         )
-        self.assertEqual(len(cleaned_labels), 4)
+        self.assertEqual(len(cleaned_labels), 2)
+        mock_group_sync.assert_called_once_with(group.index_set_id, None)
 
     def test_remove_child_from_platform_parent_group_rollback_does_not_sync(self):
         """平台级父索引组移除子成员后事务回滚，同样不应提前同步或清理父组路由。"""

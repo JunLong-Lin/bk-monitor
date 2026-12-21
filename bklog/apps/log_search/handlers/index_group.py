@@ -129,9 +129,16 @@ class IndexGroupHandler(APIModel):
         """
         删除索引组
         """
-        LogIndexSetData.objects.filter(index_set_id=self.data.index_set_id).delete()
+        from apps.log_clustering.handlers.group import schedule_group_clustering_delete_cleanup
+        from apps.log_search.models import Space
+
+        group_id = self.data.index_set_id
+        space_uid = self.data.space_uid
+        tenant_id = Space.get_tenant_id(space_uid=space_uid)
+        bk_biz_id = space_uid_to_bk_biz_id(space_uid) or 0
+        LogIndexSetData.objects.filter(index_set_id=group_id).delete()
         self.data.delete()
-        BaseIndexSetHandler.schedule_clean_router(self.data)
+        schedule_group_clustering_delete_cleanup(group_id, tenant_id, space_uid, bk_biz_id)
 
     def add_child_index_sets(self, child_index_set_ids: list):
         """
@@ -169,15 +176,21 @@ class IndexGroupHandler(APIModel):
         ]
         if to_create:
             LogIndexSetData.objects.bulk_create(to_create)
+            from apps.log_clustering.handlers.group import schedule_group_clustering_route_sync
+
+            schedule_group_clustering_route_sync([self.data.index_set_id])
             BaseIndexSetHandler.sync_router(self.data)
 
     def remove_child_index_sets(self, child_index_set_ids: list):
         """
         从索引组中移除索引集
         """
+        from apps.log_clustering.handlers.group import schedule_group_clustering_route_sync
+
         LogIndexSetData.objects.filter(
             index_set_id=self.data.index_set_id, result_table_id__in=child_index_set_ids
         ).delete()
+        schedule_group_clustering_route_sync([self.data.index_set_id])
         BaseIndexSetHandler.schedule_sync_router_by_ids([self.data.index_set_id])
 
     @staticmethod

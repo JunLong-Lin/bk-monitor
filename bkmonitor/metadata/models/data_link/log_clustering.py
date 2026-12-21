@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from typing import NamedTuple
 
 from django.conf import settings
 from django.db import transaction
@@ -24,6 +25,46 @@ PATTERN_FIELDS = {
     "dtEventTimeStamp": "long",
 }
 PATTERN_KEYS = ["index_set_id", "distance_threshold", "signature"]
+
+_GROUP_CLUSTERING_ROUTE_PATTERN = re.compile(
+    r"^bklog_index_set_(?P<group_id>\d+)_c_(?P<child_id>\d+)_(?P<kind>pattern|clustered)\.__default__$"
+)
+_SINGLE_CLUSTERING_ROUTE_PATTERN = re.compile(
+    r"^bklog_index_set_(?P<child_id>\d+)_(?P<kind>pattern|clustered)\.__default__$"
+)
+
+
+class ClusteringVirtualTableId(NamedTuple):
+    group_id: str | None
+    child_id: str
+    kind: str
+
+
+def parse_clustering_virtual_table_id(table_id: str) -> ClusteringVirtualTableId | None:
+    """解析单集与索引组聚类虚拟表名。"""
+    if not table_id or len(table_id) > 128:
+        return None
+    match = _GROUP_CLUSTERING_ROUTE_PATTERN.fullmatch(table_id)
+    if match:
+        return ClusteringVirtualTableId(
+            group_id=match.group("group_id"), child_id=match.group("child_id"), kind=match.group("kind")
+        )
+    match = _SINGLE_CLUSTERING_ROUTE_PATTERN.fullmatch(table_id)
+    if match:
+        return ClusteringVirtualTableId(group_id=None, child_id=match.group("child_id"), kind=match.group("kind"))
+    return None
+
+
+def clustering_route_origin(sink, kind: str) -> str:
+    """按路由类型获取当前聚类对应的物理结果表。"""
+    if kind == "pattern":
+        return (sink.pattern_store or {}).get("table_id") or ""
+    if kind == "clustered":
+        result = sink.result or {}
+        if result.get("mode") == "append":
+            return result.get("table_id") or ""
+        return sink.table_id or ""
+    return ""
 
 
 RESULT_FIELDS = {
@@ -62,25 +103,64 @@ def clustering_routes(sink):
     """只跟随当前聚类的虚拟表，普通检索和第三方路由由原调用方维护。"""
     prefix = f"bklog_index_set_{sink.binding['index_id']}"
     return {
-        f"{prefix}_pattern.__default__": sink.pattern_store["table_id"],
-        f"{prefix}_clustered.__default__": sink.result["table_id"]
-        if sink.result.get("mode") == "append"
-        else sink.table_id,
+        f"{prefix}_pattern.__default__": clustering_route_origin(sink, "pattern"),
+        f"{prefix}_clustered.__default__": clustering_route_origin(sink, "clustered"),
     }
+
+
+def active_clustering_route_table_ids(sink) -> list[str]:
+    """返回当前 Sink 对应子集的单集及父组聚类虚拟表。"""
+    from metadata import models
+
+    index_id = str((sink.binding or {}).get("index_id") or "")
+    if not index_id.isdigit():
+        return []
+    origins_by_kind = {
+        kind: origin
+        for kind in ("pattern", "clustered")
+        if (origin := clustering_route_origin(sink, kind))
+    }
+    if not origins_by_kind:
+        return []
+    storages = models.ESStorage.objects.filter(
+        bk_tenant_id=sink.bk_tenant_id, origin_table_id__in=set(origins_by_kind.values())
+    ).values_list("table_id", "origin_table_id")
+    candidates = set()
+    for table_id, origin_table_id in storages:
+        parsed = parse_clustering_virtual_table_id(table_id)
+        if not parsed or parsed.child_id != index_id:
+            continue
+        if origins_by_kind.get(parsed.kind) != origin_table_id:
+            continue
+        candidates.add(table_id)
+    if candidates:
+        active = set(
+            models.ResultTable.objects.filter(
+                bk_tenant_id=sink.bk_tenant_id,
+                table_id__in=candidates,
+                is_enable=True,
+                is_deleted=False,
+            ).values_list("table_id", flat=True)
+        )
+        candidates &= active
+    if not candidates:
+        return []
+    # 单集路由保持原有 pattern/clustered 顺序，父组路由稳定追加在后。
+    single_routes = [route for route in clustering_routes(sink) if route in candidates]
+    group_routes = sorted(route for route in candidates if route not in single_routes)
+    return [*single_routes, *group_routes]
 
 
 def _sync_clustering_routes(sink, cluster_id):
     from metadata import models
 
-    routes = []
-    for route, origin in clustering_routes(sink).items():
-        storage = models.ESStorage.objects.filter(
-            bk_tenant_id=sink.bk_tenant_id, table_id=route, origin_table_id=origin
-        )
-        # update 返回匹配行数。即使集群未变，也要补发上次提交后可能失败的路由。
-        if storage.update(storage_cluster_id=cluster_id):
-            routes.append(route)
-    if routes:
+    routes = active_clustering_route_table_ids(sink)
+    if not routes:
+        return
+    # update 返回匹配行数。即使集群未变，也要补发上次提交后可能失败的路由。
+    if models.ESStorage.objects.filter(bk_tenant_id=sink.bk_tenant_id, table_id__in=routes).update(
+        storage_cluster_id=cluster_id
+    ):
         transaction.on_commit(
             lambda: _enqueue_clustering_routes(sink.bk_tenant_id, routes), using=DATABASE_CONNECTION_NAME
         )

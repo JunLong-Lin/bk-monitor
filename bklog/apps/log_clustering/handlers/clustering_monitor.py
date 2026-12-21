@@ -48,6 +48,7 @@ from apps.log_clustering.constants import (
     DEFAULT_SCENARIO,
     DEFAULT_TIME_FIELD,
     DETECTS,
+    GROUP_PATTERN_NOTICE_TEMPLATE,
     ITEM_NAME_CLUSTERING,
     ITEM_NAME_NEW_CLASS,
     LEGACY_NEW_CLASS_AGG_CONDITION,
@@ -66,8 +67,15 @@ from apps.log_clustering.exceptions import (
     ClusteringIndexSetNotExistException,
     ClusteringOwnersNotExistException,
 )
+from apps.log_clustering.handlers.group import (
+    GroupClusteringContext,
+    ensure_group_config,
+    get_group_config,
+)
 from apps.log_clustering.models import (
     ClusteringConfig,
+    ClusteringGroupConfig,
+    ClusteringGroupPatternStrategy,
     ClusteringRemark,
     LogClusteringRuntime,
     SignatureStrategySettings,
@@ -76,9 +84,12 @@ from apps.log_clustering.utils.monitor import MonitorUtils
 from apps.log_clustering.utils.pattern import is_remark_group_inherit_allowed
 from apps.log_search.models import LogIndexSet
 from apps.utils.time_handler import DAY
+from bkm_space.utils import space_uid_to_bk_biz_id
 
 
 class ClusteringMonitorHandler:
+    is_group = False
+
     def __init__(self, index_set_id):
         self.index_set_id = index_set_id
         self.index_set = LogIndexSet.objects.filter(index_set_id=self.index_set_id).first()
@@ -86,8 +97,22 @@ class ClusteringMonitorHandler:
             raise ClusteringIndexSetNotExistException(
                 ClusteringIndexSetNotExistException.MESSAGE.format(index_set_id=self.index_set_id)
             )
-        self.log_index_set_data, *_ = self.index_set.indexes
-        self.clustering_config = ClusteringConfig.get_by_index_set_id(index_set_id=self.index_set_id)
+        self.is_group = bool(self.index_set.is_group)
+        if self.is_group:
+            config = get_group_config(self.index_set)
+            if not config:
+                bk_biz_id = space_uid_to_bk_biz_id(self.index_set.space_uid) or 0
+                config = ClusteringGroupConfig(
+                    index_set_id=self.index_set_id,
+                    bk_biz_id=bk_biz_id,
+                    related_space_pre_bk_biz_id=bk_biz_id or None,
+                    group_fields=[],
+                )
+            self.clustering_config = config
+            self.log_index_set_data = {"result_table_id": "", "time_field": DEFAULT_TIME_FIELD}
+        else:
+            self.log_index_set_data, *_ = self.index_set.indexes
+            self.clustering_config = ClusteringConfig.get_by_index_set_id(index_set_id=self.index_set_id)
         self.bk_biz_id = (
             self.clustering_config.bk_biz_id
             if not self.clustering_config.related_space_pre_bk_biz_id
@@ -95,10 +120,24 @@ class ClusteringMonitorHandler:
         )
         self.conf = FeatureToggleObject.toggle(BKDATA_CLUSTERING_TOGGLE).feature_config
 
+    def _ensure_group_config(self) -> ClusteringGroupConfig:
+        if not getattr(self.clustering_config, "pk", None):
+            self.clustering_config = ensure_group_config(self.index_set)
+        return self.clustering_config
+
+    def _label_index_set_id(self) -> int:
+        if self.is_group:
+            return self.index_set_id
+        return self.clustering_config.new_cls_index_set_id or self.index_set_id
+
+    def _ensure_group_route_ready(self) -> None:
+        if self.is_group and GroupClusteringContext(self.index_set).M < 1:
+            raise ValidationError(_("索引组暂无已接入聚类的有效子索引集"))
+
     @cached_property
     def is_quix(self):
         """小型化聚类的告警以 signature 为签名字段，旧聚类沿用 __dist_05。"""
-        return LogClusteringRuntime.objects.filter(index_set_id=self.index_set_id).exists()
+        return self.is_group or LogClusteringRuntime.objects.filter(index_set_id=self.index_set_id).exists()
 
     def _build_log_search_query_config(self, agg_dimension, agg_condition):
         """构造日志聚类告警共用的日志检索数据源配置。"""
@@ -111,7 +150,7 @@ class ClusteringMonitorHandler:
             "agg_condition": agg_condition,
             "metric_id": f"bk_log_search.index_set.{self.index_set_id}",
             "index_set_id": self.index_set_id,
-            "result_table_id": self.log_index_set_data["result_table_id"],
+            "result_table_id": "" if self.is_group else self.log_index_set_data["result_table_id"],
             "query_string": "*",
             "functions": [],
             "time_field": DEFAULT_TIME_FIELD,
@@ -127,6 +166,8 @@ class ClusteringMonitorHandler:
 
     def is_legacy_new_class_strategy(self):
         """存量 IntelligentDetect 策略或灰度关闭时继续使用旧链路。"""
+        if self.is_group:
+            return False
         if self.clustering_config.new_cls_strategy_output or self.clustering_config.new_cls_pattern_rt:
             return True
         flow_config = self.clustering_config.log_count_aggregation_flow or {}
@@ -145,7 +186,7 @@ class ClusteringMonitorHandler:
     ):
         """保存新类告警策略"""
         params = params or {}
-        label_index_set_id = self.clustering_config.new_cls_index_set_id or self.index_set_id
+        label_index_set_id = self._label_index_set_id()
 
         labels = DEFAULT_LABEL.copy()
         labels += [f"LogClustering/Count/{label_index_set_id}"]
@@ -231,7 +272,7 @@ class ClusteringMonitorHandler:
     def save_new_cls_clustering_strategy(self, pattern_level="", params=None):
         """保存基于 NewSeries 的新类告警策略。"""
         params = params or {}
-        label_index_set_id = self.clustering_config.new_cls_index_set_id or self.index_set_id
+        label_index_set_id = self._label_index_set_id()
         level = params.get("level", 2)
         detect_range = params.get("interval", 30) * DAY
         # BKLOG 对外语义是日志数 >= threshold，NewSeries 检测器使用严格大于判断。
@@ -312,7 +353,7 @@ class ClusteringMonitorHandler:
     ):
         """保存数量突增告警策略"""
         params = params or {}
-        label_index_set_id = self.clustering_config.new_cls_index_set_id or self.index_set_id
+        label_index_set_id = self._label_index_set_id()
 
         labels = DEFAULT_LABEL.copy()
         labels += [f"LogClustering/Count/{label_index_set_id}"]
@@ -381,7 +422,12 @@ class ClusteringMonitorHandler:
         return {"strategy_id": strategy_id, "label_name": labels}
 
     def get_notice(
-        self, label_index_set_id, user_groups, dimensions=None, message_template=DEFAULT_PATTERN_MONITOR_MSG
+        self,
+        label_index_set_id,
+        user_groups,
+        dimensions=None,
+        message_template=DEFAULT_PATTERN_MONITOR_MSG,
+        signals=None,
     ):
         if not user_groups:
             # 没配置告警组的就创建一个默认的
@@ -392,7 +438,11 @@ class ClusteringMonitorHandler:
                 )
             ]
         dimensions = dimensions or []
-        anomaly_template = message_template.replace("__clustering_field__", self.clustering_config.clustering_fields)
+        anomaly_template = (
+            message_template
+            if self.is_group
+            else message_template.replace("__clustering_field__", self.clustering_config.clustering_fields)
+        )
         notice = {
             "config_id": 0,
             "user_groups": user_groups,
@@ -410,10 +460,11 @@ class ClusteringMonitorHandler:
                 "notify_interval": ALARM_INTERVAL_CLUSTERING,
                 "template": [
                     {
-                        "signal": "abnormal",
+                        "signal": signal,
                         "message_tmpl": anomaly_template,
                         "title_tmpl": "{{business.bk_biz_name}} - {{alarm.name}}{{alarm.display_type}}",
                     }
+                    for signal in (signals or ["abnormal"])
                 ],
             },
         }
@@ -437,6 +488,17 @@ class ClusteringMonitorHandler:
         strategy_id = strategy["id"]
         signature_strategy_settings.strategy_id = strategy_id
         signature_strategy_settings.save()
+
+        if self.is_group:
+            config = self._ensure_group_config()
+            if strategy_type == StrategiesType.NORMAL_STRATEGY:
+                config.normal_strategy_enable = True
+                update_field = "normal_strategy_enable"
+            else:
+                config.new_cls_strategy_enable = True
+                update_field = "new_cls_strategy_enable"
+            config.save(update_fields=[update_field, "updated_at", "updated_by"])
+            return strategy_id
 
         if strategy_type == StrategiesType.NORMAL_STRATEGY:
             self.clustering_config.normal_strategy_output = ""
@@ -486,7 +548,7 @@ class ClusteringMonitorHandler:
         algorithms_config = strategy_config["items"][0]["algorithms"][0]
         level = algorithms_config["level"]
         user_groups = strategy_config["notice"]["user_groups"]
-        label_index_set_id = self.clustering_config.new_cls_index_set_id or self.index_set_id
+        label_index_set_id = self._label_index_set_id()
         labels = [f"LogClustering/Count/{label_index_set_id}"]
         data = {"strategy_id": strategy_id, "level": level, "user_groups": user_groups, "label_name": labels}
         if strategy_type == StrategiesType.NEW_CLS_strategy:
@@ -573,7 +635,7 @@ class ClusteringMonitorHandler:
         if "user_groups" in changes:
             strategy["notice"]["user_groups"] = changes["user_groups"] or [
                 MonitorUtils.get_or_create_notice_group(
-                    log_index_set_id=self.clustering_config.new_cls_index_set_id or self.index_set_id,
+                    log_index_set_id=self._label_index_set_id(),
                     bk_biz_id=self.bk_biz_id,
                 )
             ]
@@ -608,26 +670,46 @@ class ClusteringMonitorHandler:
         strategy_id = obj.strategy_id
         obj.delete()
 
-        if strategy_type == StrategiesType.NORMAL_STRATEGY:
-            self.clustering_config.normal_strategy_output = ""
-            self.clustering_config.normal_strategy_enable = False
+        if self.is_group:
+            config = self._ensure_group_config()
+            if strategy_type == StrategiesType.NORMAL_STRATEGY:
+                config.normal_strategy_enable = False
+                update_field = "normal_strategy_enable"
+            else:
+                config.new_cls_strategy_enable = False
+                update_field = "new_cls_strategy_enable"
+            config.save(update_fields=[update_field, "updated_at", "updated_by"])
         else:
-            self.clustering_config.new_cls_strategy_output = ""
-            self.clustering_config.new_cls_strategy_enable = False
+            if strategy_type == StrategiesType.NORMAL_STRATEGY:
+                self.clustering_config.normal_strategy_output = ""
+                self.clustering_config.normal_strategy_enable = False
+            else:
+                self.clustering_config.new_cls_strategy_output = ""
+                self.clustering_config.new_cls_strategy_enable = False
 
-        self.clustering_config.save(
-            update_fields=[
-                "normal_strategy_output",
-                "normal_strategy_enable",
-                "new_cls_strategy_output",
-                "new_cls_strategy_enable",
-            ]
-        )
+            self.clustering_config.save(
+                update_fields=[
+                    "normal_strategy_output",
+                    "normal_strategy_enable",
+                    "new_cls_strategy_output",
+                    "new_cls_strategy_enable",
+                ]
+            )
 
         MonitorApi.delete_alarm_strategy_v3(params={"bk_biz_id": self.bk_biz_id, "ids": [strategy_id]})
         return strategy_id
 
     def create_or_update_clustering_strategy(self, strategy_type, params=None):
+        if self.is_group:
+            self._ensure_group_route_ready()
+            if params is not None:
+                strategy = self._bound_strategy(strategy_type)
+                if strategy:
+                    return self._update_existing_strategy(strategy, strategy_type, params)
+            if strategy_type == StrategiesType.NORMAL_STRATEGY:
+                return self.save_normal_clustering_strategy(params=params)
+            return self.save_new_cls_clustering_strategy(params=params)
+
         # 接入流程不传表单，沿用原有模板同步数据源和模型配置。
         if params is not None:
             strategy = self._bound_strategy(strategy_type)
@@ -656,6 +738,8 @@ class ClusteringMonitorHandler:
         return result
 
     def create_or_update_pattern_strategy(self, params=None):
+        if self.is_group:
+            return self._save_group_pattern_strategy(params)
         # 日志聚类-告警策略 开关控制启/停
         data_list = self.index_set.get_indexes(has_applied=True)
         table_id = ",".join(data["result_table_id"] for data in data_list)
@@ -663,6 +747,160 @@ class ClusteringMonitorHandler:
             table_id=table_id,
             params=params,
         )
+
+    def _group_pattern_binding(self, remark_id: int) -> ClusteringGroupPatternStrategy | None:
+        return ClusteringGroupPatternStrategy.origin_objects.filter(
+            index_set_id=self.index_set_id, remark_id=remark_id
+        ).first()
+
+    def _ensure_group_notice_group(
+        self, binding: ClusteringGroupPatternStrategy | None, remark_obj: ClusteringRemark
+    ) -> int:
+        if binding and binding.notice_group_id:
+            groups = MonitorApi.search_user_groups(
+                {"bk_biz_ids": [self.bk_biz_id], "ids": [binding.notice_group_id]}
+            )
+            if groups:
+                return binding.notice_group_id
+        group = MonitorUtils.save_notice_group(
+            bk_biz_id=self.bk_biz_id,
+            name=_("{}#{}_日志聚类告警组").format(self.index_set.index_set_name, remark_obj.id),
+            message="",
+            notice_receiver=[{"type": "user", "id": name} for name in (remark_obj.owners or [])],
+            notice_way=DEFAULT_NOTICE_WAY,
+        )
+        return group["id"]
+
+    def _save_group_pattern_strategy(self, params: dict):
+        self._ensure_group_route_ready()
+        config = self._ensure_group_config()
+        enabled = bool(params.get("strategy_enabled"))
+        remark_obj = ClusteringRemark.materialize_inherited_remark(
+            bk_biz_id=config.bk_biz_id,
+            signature=params["signature"],
+            origin_pattern=params.get("origin_pattern") or "",
+            groups=params.get("groups") or {},
+            group_fields=config.group_fields or [],
+            allow_inherit=is_remark_group_inherit_allowed(self.conf, config.bk_biz_id),
+        )
+        if not remark_obj:
+            if enabled:
+                raise ClusteringOwnersNotExistException()
+            return {"strategy_id": None}
+        if enabled and not remark_obj.owners:
+            raise ClusteringOwnersNotExistException()
+
+        binding = self._group_pattern_binding(remark_obj.id)
+        if not enabled and not binding:
+            return {"strategy_id": None}
+        if binding and binding.strategy_id:
+            if not self._read_strategy(binding.strategy_id):
+                binding.strategy_id = 0
+                binding.strategy_enabled = False
+                binding.save(update_fields=["strategy_id", "strategy_enabled", "updated_at"])
+        if not enabled and (not binding or not binding.strategy_id):
+            if binding and binding.strategy_enabled:
+                binding.strategy_enabled = False
+                binding.save(update_fields=["strategy_enabled", "updated_at"])
+            return {"strategy_id": None}
+
+        notice_group_id = binding.notice_group_id if binding else 0
+        if enabled or not notice_group_id:
+            notice_group_id = self._ensure_group_notice_group(binding, remark_obj)
+        groups = params.get("groups") or {}
+        agg_dimension = [SIGNATURE_FIELD, *groups.keys()]
+        agg_condition = [
+            {
+                "key": SIGNATURE_FIELD,
+                "dimension_name": SIGNATURE_FIELD,
+                "value": [params["signature"]],
+                "method": "eq",
+                "condition": "and",
+            }
+        ] + [
+            {
+                "key": field,
+                "dimension_name": field,
+                "value": [value],
+                "method": "eq",
+                "condition": "and",
+            }
+            for field, value in groups.items()
+        ]
+        labels = DEFAULT_LABEL.copy()
+        labels.append(f"LogClustering/Count/{self.index_set_id}")
+        time_field = self.index_set.time_field or DEFAULT_TIME_FIELD
+        items = [
+            {
+                "name": f"COUNT({self.index_set.index_set_name})",
+                "no_data_config": DEFAULT_NO_DATA_CONFIG,
+                "target": [],
+                "expression": DEFAULT_EXPRESSION,
+                "functions": [],
+                "origin_sql": "",
+                "query_configs": [
+                    {
+                        "data_source_label": "bk_log_search",
+                        "data_type_label": "log",
+                        "alias": DEFAULT_EXPRESSION,
+                        "result_table_id": "",
+                        "agg_method": "COUNT",
+                        "agg_interval": 60,
+                        "agg_dimension": agg_dimension,
+                        "agg_condition": agg_condition,
+                        "metric_field": "_index",
+                        "unit": "",
+                        "metric_id": f"bk_log_search.index_set.{self.index_set_id}",
+                        "index_set_id": self.index_set_id,
+                        "query_string": "*",
+                        "custom_event_name": "",
+                        "functions": [],
+                        "time_field": time_field,
+                        "bkmonitor_strategy_id": "_index",
+                        "alert_name": "_index",
+                    }
+                ],
+                "algorithms": DEFAULT_ALGORITHMS,
+            }
+        ]
+        notice = self.get_notice(
+            label_index_set_id=self.index_set_id,
+            user_groups=[notice_group_id],
+            dimensions=agg_dimension,
+            message_template=GROUP_PATTERN_NOTICE_TEMPLATE,
+            signals=["abnormal", "recovered", "closed"],
+        )
+        request_params = {
+            "type": "monitor",
+            "bk_biz_id": self.bk_biz_id,
+            "scenario": DEFAULT_SCENARIO,
+            "name": _("{}#{}_日志聚类数量告警").format(self.index_set.index_set_name, remark_obj.id),
+            "labels": labels,
+            "is_enabled": enabled,
+            "items": items,
+            "detects": [{**DETECTS[0], "trigger_config": TRIGGER_CONFIG}],
+            "actions": [],
+            "notice": notice,
+        }
+        if binding and binding.strategy_id:
+            request_params["id"] = binding.strategy_id
+        strategy = MonitorApi.save_alarm_strategy_v3(params=request_params)
+        strategy_id = int(strategy["id"]) if isinstance(strategy, dict) else int(strategy)
+        if binding is None:
+            binding = ClusteringGroupPatternStrategy(
+                index_set_id=self.index_set_id,
+                remark_id=remark_obj.id,
+                is_deleted=False,
+            )
+        else:
+            binding.is_deleted = False
+            binding.deleted_at = None
+            binding.deleted_by = None
+        binding.strategy_id = strategy_id
+        binding.strategy_enabled = enabled
+        binding.notice_group_id = notice_group_id
+        binding.save()
+        return {"strategy_id": strategy_id}
 
     @atomic
     def save_pattern_strategy(self, table_id, params):
@@ -727,7 +965,7 @@ class ClusteringMonitorHandler:
                 for agg in group_data
             ]
 
-        label_index_set_id = self.clustering_config.new_cls_index_set_id or self.index_set_id
+        label_index_set_id = self._label_index_set_id()
         labels = DEFAULT_LABEL.copy()
         name = _("{}#{}_日志聚类数量告警").format(self.index_set.index_set_name, remark_obj.id)
         time_field = self.index_set.time_field
